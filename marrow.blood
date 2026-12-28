@@ -1,0 +1,23 @@
+// Unofficial Marrow port of Granular Hunger by Tetro48 (CC0-1.0).
+// Not made by, endorsed by, or affiliated with the upstream author.
+Mod {
+    id: "granularhunger"
+    name: "Granular Hunger (Unofficial Marrow Port)"
+    version: "0.0.1"
+    description: "A hunger bar of 60 points with fat on top, its own drain, healing and starving. Unofficial Marrow port."
+    side: .Both
+    sdk: "^0.3.18"
+    mc: ["26.4.1"]
+    license: "MIT"
+    authors: ["G9Pedro", "Tetro48 (upstream)"]
+    icon: "assets/granularhunger/icon.png"
+    repo: "https://github.com/G9Pedro/marrow-granularhunger"
+    homepage: "https://github.com/G9Pedro/marrow-granularhunger"
+    issues: "https://github.com/G9Pedro/marrow-granularhunger/issues"
+    has_config_screen: true
+    client_config: ["fatColor", "displayOverlay", "hungerShakeOnExhaustion"]
+    caps: [.WorldRead, .WorldWrite, .Save, .Net, .Hud, .Assets]
+    hooks: [.ServerTick, .ItemAction, .BlockInteract, .WorldLoad, .WorldSave, .HudPhase, .NetS2c, .ConfigReload, .Shutdown]
+    item_uses: ["#c:foods"]
+    deps: []
+}

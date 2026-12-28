@@ -1,0 +1,529 @@
+namespace granularhunger
+
+// The hunger system of Tetro48/FabricMod-GranularHunger. Written new in Blood.
+
+priv const ID: str = "granularhunger"
+/// Food points of a full bar; Minecraft has 20.
+pub const MAX_FOOD: i32 = 60i32
+/// Exhaustion that burns one point.
+priv const BURN: f32 = 4.0f32 / 3.0f32
+/// Marrow's key for the file of who has what.
+priv const SAVE_KEY: u64 = 1u64
+/// At and below this many points there is no sprinting.
+priv const NO_SPRINT: i32 = 18i32
+priv const MAX_SAVED: u64 = 4096u64
+
+/// The settings, under the names of the original.
+pub fn config_schema() -> content.CfgSchema {
+    let s: content.CfgSchema = content.CfgSchema.for_mod(ID)
+    let mode: content.CfgField = content.CfgField.choice("behaviorMode", ["btw", "vanilla"], "btw")
+    s.add(mode.server().with_label("granular_hunger.config.system.behavior_mode").with_tooltip("granular_hunger.config.system.behavior_mode.description"))
+    let btw: content.CfgField = content.CfgField.float("hungerRatioRegen_BTWMode", 0.0f64, 1.0f64, 0.4f64)
+    s.add(btw.server())
+    let van: content.CfgField = content.CfgField.float("hungerRatioRegen_VanillaMode", 0.0f64, 1.0f64, 0.85f64)
+    s.add(van.server())
+    let rate: content.CfgField = content.CfgField.float("exhaustionRate", 0.0f64, 1000.0f64, 0.0f64)
+    s.add(rate.server().with_label("granular_hunger.config.system.exhaustion_rate").with_tooltip("granular_hunger.config.system.exhaustion_rate.description"))
+    let fat: content.CfgField = content.CfgField.text("fatColor", "FFFFFF")
+    s.add(fat.client().with_label("granular_hunger.config.visuals.fat_color"))
+    let overlay: content.CfgField = content.CfgField.flag("displayOverlay", true)
+    s.add(overlay.client().with_label("granular_hunger.config.visuals.fill_overlay").with_tooltip("granular_hunger.config.visuals.fill_overlay.description"))
+    let shake: content.CfgField = content.CfgField.flag("hungerShakeOnExhaustion", true)
+    s.add(shake.client().with_label("granular_hunger.config.visuals.hunger_bar_shake_on_exhaustion").with_tooltip("granular_hunger.config.visuals.hunger_bar_shake_on_exhaustion.description"))
+    s
+}
+
+/// Food and fat of a player, or of what they hold.
+@derive(Copy, Eq)
+pub struct Meal {
+    /// Points of 60.
+    pub food: i32
+    /// Saturation; in BTW mode this is fat that can pass the food.
+    pub sat: f32
+}
+
+/// What eating `nutrition` and `saturation` (Minecraft's numbers) does to `now`.
+/// Food counts three times. In BTW mode only what does not fit turns into fat.
+pub fn eat(now: Meal, nutrition: i32, saturation: f32, btw: bool) -> Meal {
+    let n: i32 = nutrition * 3i32
+    let s: f32 = saturation * 3.0f32
+    let food: i32 = clamp(now.food + n, 0i32, MAX_FOOD)
+    add_fat(now, food, n, s, btw)
+}
+
+priv fn add_fat(now: Meal, food: i32, n: i32, s: f32, btw: bool) -> Meal {
+    let gain: f32 = if !btw {
+        s
+    } else if n > 0i32 {
+        let over: i32 = if now.food + n > MAX_FOOD { now.food + n - MAX_FOOD } else { 0i32 }
+        s * over.to_f32() / n.to_f32()
+    } else {
+        0.0f32
+    }
+    let sat: f32 = now.sat + gain
+    let cap: f32 = if btw { MAX_FOOD.to_f32() } else { food.to_f32() }
+    Meal { food: food, sat: if sat > cap { cap } else { sat } }
+}
+
+/// A slice of cake is four points and sixteen saturation in the original, not tripled.
+pub fn eat_cake(now: Meal, btw: bool) -> Meal {
+    add_fat(now, clamp(now.food + 4i32, 0i32, MAX_FOOD), 4i32, 16.0f32, btw)
+}
+
+priv fn clamp(v: i32, low: i32, high: i32) -> i32 {
+    if v < low { low } else if v > high { high } else { v }
+}
+
+/// Burns exhaustion into fat and food. Returns the exhaustion left over.
+pub fn burn(mut m: Meal, exhaustion: f32, btw: bool) -> f32 {
+    let left: f32 = exhaustion
+    while left > BURN {
+        let fat: bool = if btw { ((m.food + 5i32) / 6i32).to_f32() < m.sat / 6.0f32 } else { m.sat > 0.0f32 }
+        if fat {
+            let step: f32 = 1.0f32 / BURN
+            if step > m.sat {
+                left = (step - m.sat) * BURN
+                m.sat = 0.0f32
+            } else {
+                m.sat -= step
+                left -= 1.0f32
+            }
+        } else {
+            left -= BURN
+            if m.food > 0i32 {
+                m.food -= 1i32
+            }
+        }
+        // The original stops after one round without fat in vanilla mode, and after one of food in BTW mode.
+        if (btw && !fat) || (!btw && left < BURN) {
+            break
+        }
+    }
+    left
+}
+
+/// One player the server looks after.
+@derive(Copy)
+pub struct Eater {
+    /// The player's UUID.
+    pub hi: u64
+    /// The player's UUID.
+    pub lo: u64
+    /// The player id of this session, `0` while away.
+    pub id: u32
+    /// Food and fat as this mod left them.
+    pub meal: Meal
+    /// Ticks towards healing or starving.
+    pub timer: u32
+    /// Food being eaten: nutrition, or `-1` for none; `CAKE` for a slice.
+    pub pending: i32
+    /// Saturation of the food being eaten.
+    pub pending_sat: f32
+    /// Exhaustion after the last tick, to see new strain.
+    pub exhaustion: f32
+    /// Too hungry to sprint.
+    pub slowed: bool
+    /// What the client was told last.
+    pub sent: Meal
+}
+
+priv const CAKE: i32 = -2i32
+
+/// Server memory.
+pub struct State {
+    /// Everyone who has played with the mod.
+    pub eaters: Vec<Eater>
+    /// The saved file has been read.
+    pub loaded: bool
+    /// The file could not be read and must not be written over.
+    pub broken: bool
+    /// BTW or vanilla-like, its regeneration ratio and the passive drain.
+    pub btw: bool
+    /// Share of the bar needed to heal.
+    pub ratio: f32
+    /// Passive drain.
+    pub rate: f32
+}
+
+priv fn read_settings(mut st: State) needs { marrow.Core } {
+    let sc: content.CfgSchema = config_schema()
+    let store: content.CfgStore = marrow.cfg_read(sc, ID)
+    st.btw = (content.CfgStore.get_str(store, sc, "behaviorMode") ?? "btw") != "vanilla"
+    let key: str = if st.btw { "hungerRatioRegen_BTWMode" } else { "hungerRatioRegen_VanillaMode" }
+    st.ratio = (content.CfgStore.get_float(store, sc, key) ?? 0.4f64).to_f32()
+    st.rate = (content.CfgStore.get_float(store, sc, "exhaustionRate") ?? 0.0f64).to_f32()
+}
+
+priv fn claim() -> Option<marrow.StateLease<std.Box<State>>> needs { marrow.Core } {
+    marrow.state_claim_server<std.Box<State>>(|| {
+        let st: State = State { eaters: Vec.new<Eater>(), loaded: false, broken: false, btw: true, ratio: 0.4f32, rate: 0.0f32 }
+        read_settings(mut st)
+        std.Box.new<State>(st)
+    })
+}
+
+priv fn fresh(hi: u64, lo: u64) -> Eater {
+    Eater {
+        hi: hi, lo: lo, id: 0u32, meal: Meal { food: 0i32, sat: 0.0f32 }, timer: 0u32, pending: -1i32,
+        pending_sat: 0.0f32, exhaustion: 0.0f32, slowed: false, sent: Meal { food: -1i32, sat: 0.0f32 },
+    }
+}
+
+/// The saved players: 8 + 8 + 4 + 4 bytes each.
+priv fn load(mut st: State) needs { marrow.Save } {
+    st.loaded = true
+    let probe: [u8; 1] = [0u8]
+    let n: i64 = marrow.Save.load_blob(SAVE_KEY, mut probe)
+    if n == -1i64 {
+        return
+    }
+    if n < 0i64 || n > (MAX_SAVED * 24u64).to_i64() || n % 24i64 != 0i64 {
+        st.broken = true
+        return
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(n.to_u64(), 0u8)
+    if marrow.Save.load_blob(SAVE_KEY, mut buf.view_of_mut()) != n {
+        st.broken = true
+        return
+    }
+    let r: prim.ByteReader = prim.ByteReader.new(buf.view_of())
+    for i in 0u64..n.to_u64() / 24u64 {
+        if r.read_u64_le() is .Some(hi) && r.read_u64_le() is .Some(lo) && r.read_u32_le() is .Some(food) && r.read_f32_le() is .Some(sat) {
+            let e: Eater = fresh(hi, lo)
+            e.meal = Meal { food: if food > 60u32 { MAX_FOOD } else { food.to_i32() }, sat: if sat >= 0.0f32 && sat <= 60.0f32 { sat } else { 0.0f32 } }
+            st.eaters.push(e)
+        }
+    }
+}
+
+/// Keeps food and fat over a restart: Minecraft's own file would cap the food at 20.
+pub fn on_world_save() needs { marrow.Core, marrow.Save } {
+    let .Some(lease) = claim() else { return }
+    defer marrow.state_release<std.Box<State>>(move lease)
+    let slot: [State] = std.Box.view_of_mut<State>(mut lease.value)
+    if !slot[0u64].loaded || slot[0u64].broken {
+        return
+    }
+    let w: Vec<u8> = Vec.with_capacity<u8>(slot[0u64].eaters.len() * 24u64)
+    for i in 0u64..slot[0u64].eaters.len() {
+        let e: Eater = slot[0u64].eaters[i]
+        prim.push_u64_le(mut w, e.hi)
+        prim.push_u64_le(mut w, e.lo)
+        prim.push_u32_le(mut w, e.meal.food.to_u32())
+        prim.push_f32_le(mut w, e.meal.sat)
+    }
+    let _: bool = marrow.Save.save_blob(SAVE_KEY, w.view_of())
+}
+
+/// A new world starts with nobody.
+pub fn on_world_load() needs { marrow.Core } {
+    marrow.state_drop_server<std.Box<State>>()
+}
+
+/// Settings were saved.
+pub fn on_config_reload() needs { marrow.Core } {
+    let .Some(lease) = claim() else { return }
+    defer marrow.state_release<std.Box<State>>(move lease)
+    let slot: [State] = std.Box.view_of_mut<State>(mut lease.value)
+    read_settings(mut slot[0u64])
+}
+
+priv fn index_of(st: State, hi: u64, lo: u64) -> Option<u64> {
+    for i in 0u64..st.eaters.len() {
+        if st.eaters[i].hi == hi && st.eaters[i].lo == lo {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn channel() -> u64 {
+    marrow.channel_hash("granularhunger:food")
+}
+
+priv fn heal_ticks(difficulty: u8) -> u32 {
+    if difficulty == 0u8 { 160u32 } else if difficulty == 1u8 { 240u32 } else { 400u32 }
+}
+
+/// Healing and starving.
+priv fn health(st: State, mut e: Eater, v: marrow.PlayerVitals, max_health: bool) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let dim: i32 = marrow.WorldRead.player_dim(e.id)
+    let regen: bool = marrow.WorldRead.game_rule_bool(dim, marrow.channel_hash("minecraft:natural_health_regeneration")) ?? true
+    let hurt: bool = !max_health
+    let full: f32 = MAX_FOOD.to_f32()
+    let food: f32 = e.meal.food.to_f32()
+    if st.btw {
+        if regen && hurt && food > full * st.ratio {
+            e.timer += 1u32
+            let difficulty: u8 = if marrow.WorldRead.world_info(dim) is .Some(w) { w.difficulty } else { 2u8 }
+            if e.timer >= heal_ticks(difficulty) {
+                let _: bool = marrow.WorldWrite.player_heal(e.id, 1.0f32)
+                e.timer = 0u32
+            }
+        }
+    } else if regen && hurt && e.meal.sat > 0.0f32 && e.meal.food >= MAX_FOOD {
+        e.timer += 1u32
+        if e.timer >= 10u32 {
+            let spent: f32 = if e.meal.sat < 6.0f32 { e.meal.sat } else { 6.0f32 }
+            let _: bool = marrow.WorldWrite.player_heal(e.id, spent / 6.0f32)
+            let _: bool = marrow.WorldWrite.player_add_exhaustion(e.id, spent)
+            e.timer = 0u32
+        }
+    } else if regen && hurt && food >= full * st.ratio {
+        e.timer += 1u32
+        if e.timer >= 80u32 {
+            let _: bool = marrow.WorldWrite.player_heal(e.id, 1.0f32)
+            let _: bool = marrow.WorldWrite.player_add_exhaustion(e.id, 6.0f32)
+            e.timer = 0u32
+        }
+    }
+    if e.meal.food == 0i32 && e.meal.sat <= 0.0f32 {
+        e.timer += 1u32
+        if e.timer >= 80u32 {
+            if marrow.player_entity(e.id) != ai.ENTITY_NULL {
+                let _: marrow.DamageEvent = marrow.WorldWrite.apply_damage(marrow.player_entity(e.id), marrow.channel_hash("minecraft:starve"), 1.0f32, ai.ENTITY_NULL)
+            }
+            e.timer = 0u32
+        }
+    } else if !regen || !hurt {
+        e.timer = 0u32
+    }
+}
+
+/// A hungry player cannot sprint. Creative and spectator players are exempt in the host.
+priv fn sprint(mut e: Eater) needs { marrow.WorldWrite } {
+    let blocked: bool = e.meal.food <= NO_SPRINT
+    if blocked != e.slowed && marrow.WorldWrite.player_set_sprint_blocked(e.id, blocked) {
+        e.slowed = blocked
+    }
+}
+
+/// What the held food would give, for the preview.
+priv fn preview(st: State, e: Eater) -> Meal needs { marrow.WorldRead } {
+    let hand: marrow.StackHandle = marrow.WorldRead.player_slot_get(e.id, marrow.WorldRead.player_selected_slot(e.id.to_u64()).to_u16())
+    if marrow.stack_handle_is_empty(hand) {
+        return e.meal
+    }
+    let .Some(info) = marrow.WorldRead.item_food(hand.key.bits, hand.aux_val.to_u32()) else { return e.meal }
+    let always: bool = (info.flags & marrow.FOOD_FLAG_CAN_ALWAYS_EAT) != 0u32
+    if (info.flags & marrow.FOOD_FLAG_HAS_FOOD) == 0u32 || (e.meal.food >= MAX_FOOD && !always) {
+        return e.meal
+    }
+    eat(e.meal, info.nutrition, info.saturation, st.btw)
+}
+
+priv fn tick_player(mut st: State, id: u32, mut e: Eater) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let .Some(v) = marrow.WorldRead.player_vitals(id) else { return }
+    let joined: bool = e.id != id
+    if joined {
+        e.id = id
+        e.slowed = false
+        e.sent = Meal { food: -1i32, sat: 0.0f32 }
+        let _: bool = marrow.WorldWrite.player_set_food_max(id, MAX_FOOD)
+        let _: bool = marrow.WorldWrite.player_set_hunger_rules_off(id, marrow.HUNGER_RULE_DRAIN | marrow.HUNGER_RULE_HEAL | marrow.HUNGER_RULE_STARVE)
+    }
+    let before: Meal = e.meal
+    let seen: Meal = Meal { food: v.food.to_i32(), sat: v.saturation }
+    if !joined {
+        let gain: i32 = seen.food - before.food
+        if e.pending == CAKE && gain > 0i32 {
+            e.meal = eat_cake(before, st.btw)
+        } else if e.pending >= 0i32 {
+            e.meal = eat(before, e.pending, e.pending_sat, st.btw)
+        } else if gain != 0i32 || v.saturation > before.sat + 0.01f32 {
+            // Commands, effects and other mods: what they did stays.
+            e.meal = Meal { food: seen.food, sat: if v.saturation > before.sat { v.saturation } else { before.sat } }
+        }
+    }
+    e.pending = -1i32
+    let strain: f32 = marrow.WorldRead.player_exhaustion(id) ?? 0.0f32
+    let new_strain: bool = strain > e.exhaustion + 0.001f32
+    let meal: Meal = e.meal
+    let left: f32 = burn(mut meal, strain, st.btw) + st.rate * (0.5f32 / 600.0f32)
+    e.meal = meal
+    e.exhaustion = left
+    if e.meal != seen || left != strain {
+        let mask: u8 = marrow.FOOD_MASK_FOOD | marrow.FOOD_MASK_SATURATION | marrow.FOOD_MASK_EXHAUSTION
+        let _: bool = marrow.WorldWrite.player_set_food(id, e.meal.food, e.meal.sat, left, mask)
+    }
+    health(st, mut e, v, v.health >= v.max_health)
+    sprint(mut e)
+    let held: Meal = preview(st, e)
+    if e.sent != e.meal || new_strain || held != e.meal {
+        let w: Vec<u8> = Vec.with_capacity<u8>(20u64)
+        prim.push_u32_le(mut w, e.meal.food.to_u32())
+        prim.push_f32_le(mut w, e.meal.sat)
+        prim.push_u32_le(mut w, held.food.to_u32())
+        prim.push_f32_le(mut w, held.sat)
+        prim.push_u32_le(mut w, if new_strain { 1u32 } else { 0u32 })
+        if marrow.Net.send_player(id, channel(), w.view_of()) {
+            // A held food is sent again each tick, so that putting it away is seen.
+            e.sent = if held == e.meal { e.meal } else { Meal { food: -1i32, sat: 0.0f32 } }
+        }
+    }
+}
+
+/// The hunger rules, once a tick for each player.
+pub fn on_server_tick() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Net } {
+    let .Some(lease) = claim() else { return }
+    defer marrow.state_release<std.Box<State>>(move lease)
+    let slot: [State] = std.Box.view_of_mut<State>(mut lease.value)
+    if !slot[0u64].loaded {
+        load(mut slot[0u64])
+    }
+    let ids: [u32; 256] = [0u32; 256]
+    let count: u64 = marrow.WorldRead.player_list(mut ids).to_u64()
+    // Who left has to be set up again when they return.
+    for i in 0u64..slot[0u64].eaters.len() {
+        let gone: bool = slot[0u64].eaters[i].id != 0u32
+        if gone {
+            let here: bool = false
+            for p in 0u64..count {
+                if ids[p] == slot[0u64].eaters[i].id {
+                    here = true
+                }
+            }
+            if !here {
+                slot[0u64].eaters[i].id = 0u32
+            }
+        }
+    }
+    for p in 0u64..count {
+        let id: u32 = ids[p]
+        let .Some((hi, lo)) = marrow.WorldRead.player_uuid(id) else { continue }
+        let .Some(v) = marrow.WorldRead.player_vitals(id) else { continue }
+        let at: Option<u64> = index_of(slot[0u64], hi, lo)
+        if (v.flags & marrow.PLAYER_FLAG_DEAD) != 0u32 {
+            // Death starts the bar again.
+            if at is .Some(i) {
+                let _: Eater = slot[0u64].eaters.swap_remove(i) ?? fresh(hi, lo)
+            }
+            continue
+        }
+        let i: u64 = match at {
+            .Some(found) => found,
+            .None => {
+                if slot[0u64].eaters.len() >= MAX_SAVED {
+                    continue
+                }
+                // Three times what Minecraft had. A brand new bar has no fat in BTW mode.
+                let e: Eater = fresh(hi, lo)
+                let unused: bool = slot[0u64].btw && v.food == 20u32 && v.saturation == 5.0f32
+                e.meal = Meal {
+                    food: clamp(v.food.to_i32() * 3i32, 0i32, MAX_FOOD),
+                    sat: if unused { 0.0f32 } else if v.saturation < 20.0f32 { v.saturation * 3.0f32 } else { 60.0f32 },
+                }
+                slot[0u64].eaters.push(e)
+                slot[0u64].eaters.len() - 1u64
+            },
+        }
+        let e: Eater = slot[0u64].eaters[i]
+        tick_player(mut slot[0u64], id, mut e)
+        slot[0u64].eaters[i] = e
+    }
+}
+
+priv fn hungry_effect(player: u32) -> bool needs { marrow.WorldRead } {
+    let effects: [marrow.ActiveEffect; 32] = [marrow.active_effect_empty(); 32]
+    let n: u64 = marrow.WorldRead.player_effects(player, mut effects).to_u64()
+    for i in 0u64..n {
+        if effects[i].effect_hash == marrow.channel_hash("minecraft:hunger") {
+            return true
+        }
+    }
+    false
+}
+
+/// Food that has been eaten is noted for the next tick. Nobody eats while hungry from poison.
+pub fn on_item_action() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    if ev.player_id == 0u32 || (ev.flags & (marrow.EV_FLAG_ITEM_USE_TICK | marrow.EV_FLAG_ITEM_RELEASE_USE)) != 0u32 {
+        return
+    }
+    let meta: u32 = if (ev.flags & marrow.EV_FLAG_ITEM_META) != 0u32 { ev.meta_id } else { 0u32 }
+    let .Some(info) = marrow.WorldRead.item_food(ev.item_hash, meta) else { return }
+    if (info.flags & marrow.FOOD_FLAG_HAS_FOOD) == 0u32 {
+        return
+    }
+    if (ev.flags & marrow.EV_FLAG_ITEM_FINISH_USE) == 0u32 {
+        if hungry_effect(ev.player_id) {
+            marrow.Core.cancel_event()
+            let at: marrow.Vec3d = marrow.WorldRead.player_pos(ev.player_id)
+            let sound: u16 = marrow.encode_client_sound_flags(marrow.SOUND_SOURCE_PLAYERS, false) ?? 0u16
+            marrow.WorldWrite.play_sound(marrow.channel_hash("minecraft:entity.player.burp"), 0u64, ev.dim, at, 0.25f32, 1.0f32, sound)
+        }
+        return
+    }
+    note_food(ev.player_id, info.nutrition, info.saturation)
+}
+
+priv fn note_food(player: u32, nutrition: i32, saturation: f32) needs { marrow.Core } {
+    let .Some(lease) = claim() else { return }
+    defer marrow.state_release<std.Box<State>>(move lease)
+    let slot: [State] = std.Box.view_of_mut<State>(mut lease.value)
+    for i in 0u64..slot[0u64].eaters.len() {
+        if slot[0u64].eaters[i].id == player {
+            slot[0u64].eaters[i].pending = nutrition
+            slot[0u64].eaters[i].pending_sat = saturation
+        }
+    }
+}
+
+/// Cake gives the original's four points, and can be eaten with a full bar.
+pub fn on_block_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    if ev.player_id == 0u32 || ev.block_hash != marrow.channel_hash("minecraft:cake") || (ev.flags & 1u32) != 0u32 {
+        return
+    }
+    // A candle is put on a whole cake, not eaten with it.
+    if marrow.Data.tag_has(marrow.channel_hash("minecraft:candles"), resource.key_from_bits(ev.item_hash)) {
+        return
+    }
+    if !marrow.WorldRead.player_may_interact(ev.player_id, ev.dim, ev.x, ev.y, ev.z) {
+        return
+    }
+    let .Some(v) = marrow.WorldRead.player_vitals(ev.player_id) else { return }
+    if v.food.to_i32() < MAX_FOOD {
+        // Minecraft eats the slice; the next tick sets the original's values.
+        note_food(ev.player_id, CAKE, 0.0f32)
+        return
+    }
+    // Minecraft refuses a full player, so the slice is taken here.
+    let state: u32 = marrow.WorldRead.get_block(ev.dim, ev.x, ev.y, ev.z)
+    let next: u32 = next_bite(state)
+    marrow.Core.cancel_event()
+    marrow.WorldWrite.set_block(ev.dim, ev.x, ev.y, ev.z, next)
+    let .Some(lease) = claim() else { return }
+    defer marrow.state_release<std.Box<State>>(move lease)
+    let slot: [State] = std.Box.view_of_mut<State>(mut lease.value)
+    for i in 0u64..slot[0u64].eaters.len() {
+        if slot[0u64].eaters[i].id == ev.player_id {
+            let btw: bool = slot[0u64].btw
+            let e: Eater = slot[0u64].eaters[i]
+            e.meal = eat_cake(e.meal, btw)
+            slot[0u64].eaters[i] = e
+            let mask: u8 = marrow.FOOD_MASK_FOOD | marrow.FOOD_MASK_SATURATION
+            let _: bool = marrow.WorldWrite.player_set_food(ev.player_id, e.meal.food, e.meal.sat, 0.0f32, mask)
+        }
+    }
+}
+
+/// The cake with one slice less, air after the last.
+priv fn next_bite(state: u32) -> u32 needs { marrow.WorldRead } {
+    for bites in 1u32..7u32 {
+        if marrow.WorldRead.block_state_with(state, "bites", "$bites") is .Some(s) && s == state {
+            if bites == 6u32 {
+                return 0u32
+            }
+            let more: u32 = bites + 1u32
+            return marrow.WorldRead.block_state_with(state, "bites", "$more") ?? state
+        }
+    }
+    marrow.WorldRead.block_state_with(state, "bites", "1") ?? state
+}
+
+/// Forgets the server's memory and the client's.
+pub fn on_shutdown() needs { marrow.Core } {
+    marrow.state_drop_server<std.Box<State>>()
+    marrow.state_drop_client<std.Box<Bar>>()
+}

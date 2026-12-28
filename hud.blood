@@ -1,0 +1,161 @@
+namespace granularhunger
+
+// The hunger bar: ten icons of six points, a fat outline, the preview of held food and the shake.
+
+/// Client memory, filled by the server.
+pub struct Bar {
+    /// Food and fat now.
+    pub now: Meal
+    /// With the held food.
+    pub held: Meal
+    /// Game ticks the bar still shakes.
+    pub shake_until: i32
+    /// The server has strained the player since the last frame.
+    pub strained: bool
+    /// The server has sent something.
+    pub known: bool
+    /// Colour of the fat outline.
+    pub fat: u32
+    /// Show the preview.
+    pub overlay: bool
+    /// Shake on strain.
+    pub shakes: bool
+}
+
+priv fn claim_bar() -> Option<marrow.StateLease<std.Box<Bar>>> needs { marrow.Core } {
+    marrow.state_claim_client<std.Box<Bar>>(|| {
+        let none: Meal = Meal { food: 0i32, sat: 0.0f32 }
+        let bar: Bar = Bar { now: none, held: none, shake_until: 0i32, strained: false, known: false, fat: 0xFFFFFFFFu32, overlay: true, shakes: true }
+        read_look(mut bar)
+        std.Box.new<Bar>(bar)
+    })
+}
+
+/// `RRGGBB` as an opaque colour; white when it is not six hex digits.
+pub fn color(text: str) -> u32 {
+    let raw: [u8] = text
+    let start: u64 = if raw.len() == 7u64 && raw[0u64] == '#' { 1u64 } else { 0u64 }
+    if raw.len() - start != 6u64 {
+        return 0xFFFFFFFFu32
+    }
+    let rgb: u32 = 0u32
+    for i in start..raw.len() {
+        let c: u8 = raw[i]
+        let digit: u8 = if c >= '0' && c <= '9' {
+            c - '0'
+        } else if c >= 'a' && c <= 'f' {
+            c - 'a' + 10u8
+        } else if c >= 'A' && c <= 'F' {
+            c - 'A' + 10u8
+        } else {
+            return 0xFFFFFFFFu32
+        }
+        rgb = rgb * 16u32 + digit.to_u32()
+    }
+    0xFF000000u32 | rgb
+}
+
+priv fn read_look(mut bar: Bar) needs { marrow.Core } {
+    let sc: content.CfgSchema = config_schema()
+    let store: content.CfgStore = marrow.cfg_read(sc, "granularhunger")
+    bar.fat = color(content.CfgStore.get_str(store, sc, "fatColor") ?? "")
+    bar.overlay = content.CfgStore.get_bool(store, sc, "displayOverlay") ?? true
+    bar.shakes = content.CfgStore.get_bool(store, sc, "hungerShakeOnExhaustion") ?? true
+}
+
+/// The food of this player, from the server.
+pub fn on_net_s2c() needs { marrow.Core, marrow.Net } {
+    let .Some(lease) = claim_bar() else { return }
+    defer marrow.state_release<std.Box<Bar>>(move lease)
+    let slot: [Bar] = std.Box.view_of_mut<Bar>(mut lease.value)
+    let buf: [u8; 20] = [0u8; 20]
+    for n in 0u32..64u32 {
+        let .Some((_, len)) = marrow.Net.recv(marrow.channel_hash("granularhunger:food"), mut buf) else { break }
+        if len != 20u32 {
+            continue
+        }
+        let r: prim.ByteReader = prim.ByteReader.new(buf[0u64..20u64])
+        if r.read_u32_le() is .Some(food) && r.read_f32_le() is .Some(sat) && r.read_u32_le() is .Some(held) && r.read_f32_le() is .Some(held_sat) && r.read_u32_le() is .Some(strain) {
+            slot[0u64].now = Meal { food: bounded(food), sat: sat }
+            slot[0u64].held = Meal { food: bounded(held), sat: held_sat }
+            slot[0u64].strained = slot[0u64].strained || strain != 0u32
+            slot[0u64].known = true
+        }
+    }
+}
+
+priv fn bounded(food: u32) -> i32 {
+    if food > 60u32 { 60i32 } else { food.to_i32() }
+}
+
+priv fn icon(key: str, x: i32, y: i32, pixels: i32, tint: u32) needs { marrow.Ui } {
+    // The icon fills from the right.
+    let w: f32 = pixels.to_f32()
+    let src: marrow.Rect = marrow.rect(9.0f32 - w, 0.0f32, w, 9.0f32)
+    let dst: marrow.Rect = marrow.rect(x.to_f32() + 9.0f32 - w, y.to_f32(), w, 9.0f32)
+    let _: bool = marrow.Ui.sprite(marrow.channel_hash(key), src, dst, tint)
+}
+
+/// Pixels of icon `j` that `food` fills.
+pub fn food_pixels(food: i32, j: i32) -> i32 {
+    let pips: i32 = food - j * 6i32
+    if pips <= 0i32 { 0i32 } else if pips >= 6i32 { 8i32 } else if pips < 1i32 { 3i32 } else { pips + 2i32 }
+}
+
+/// Pixels of icon `j` that `fat` outlines.
+pub fn fat_pixels(fat: f32, j: i32) -> i32 {
+    let pips: i32 = ((fat + 0.124f32) / 0.75f32).to_i32() - j * 8i32
+    if pips <= 0i32 { 0i32 } else if pips >= 8i32 { 9i32 } else { pips + 1i32 }
+}
+
+priv fn draw(mut bar: Bar, ctx: marrow.HudPhaseContext) needs { marrow.Ui, marrow.Core } {
+    if bar.strained && bar.shakes {
+        bar.shake_until = ctx.gui_ticks + 3i32
+    }
+    bar.strained = false
+    let shaking: bool = ctx.gui_ticks < bar.shake_until || (bar.now.food < MAX_FOOD / 2i32 && ctx.gui_ticks % (bar.now.food + 1i32) == 0i32)
+    let seed: u64 = std.rand.splitmix_mix(ctx.gui_ticks.to_u64())
+    let pulse: f32 = (ctx.gui_ticks % 24i32).to_f32() / 24.0f32
+    let wave: f32 = if pulse < 0.5f32 { pulse * 2.0f32 } else { 2.0f32 - pulse * 2.0f32 }
+    let alpha: u32 = (wave * 191.0f32).to_u32()
+    let faint: u32 = (alpha << 24u32) | 0xFFFFFFu32
+    let fat_faint: u32 = (alpha << 24u32) | (bar.fat & 0xFFFFFFu32)
+    for j in 0i32..10i32 {
+        let x: i32 = ctx.x - j * 8i32 - 9i32
+        let y: i32 = ctx.y
+        if shaking {
+            y += ((seed >> (j * 2i32).to_u64()) % 3u64).to_i32() - 1i32
+        }
+        icon("minecraft:hud/food_empty", x, y, 9i32, 0xFFFFFFFFu32)
+        let fat: i32 = fat_pixels(bar.now.sat, j)
+        if fat > 0i32 {
+            icon("granularhunger:hud/food_fat_outline", x, y, fat, bar.fat)
+        }
+        let food: i32 = food_pixels(bar.now.food, j)
+        if bar.overlay && fat_pixels(bar.held.sat, j) > fat {
+            icon("granularhunger:hud/food_fat_outline", x, y, fat_pixels(bar.held.sat, j), fat_faint)
+        }
+        if food > 0i32 {
+            icon("minecraft:hud/food_full", x, y, food, 0xFFFFFFFFu32)
+        }
+        if bar.overlay && food_pixels(bar.held.food, j) > food {
+            icon("minecraft:hud/food_full", x, y, food_pixels(bar.held.food, j), faint)
+        }
+    }
+}
+
+/// Draws this bar where Minecraft's food was.
+pub fn on_hud_phase() needs { marrow.Core, marrow.Ui } {
+    let .Some(ctx) = marrow.Ui.hud_phase_context() else { return }
+    if ctx.phase != marrow.HUD_PHASE_PRE_FOOD {
+        return
+    }
+    let .Some(lease) = claim_bar() else { return }
+    defer marrow.state_release<std.Box<Bar>>(move lease)
+    let slot: [Bar] = std.Box.view_of_mut<Bar>(mut lease.value)
+    // Without word from the server, Minecraft's own bar stays.
+    let _: bool = marrow.Ui.set_hud_suppress(if slot[0u64].known { marrow.HUD_SUPPRESS_FOOD } else { 0u32 })
+    if slot[0u64].known {
+        draw(mut slot[0u64], ctx)
+    }
+}
