@@ -36,7 +36,7 @@ In the Marrow launcher, or `marrow add granularhunger`.
 
 Its in-game test, [`tests/e2e/granularhunger.json`](./tests/e2e/granularhunger.json), passes in the real Minecraft 26.4.1.
 
-Tested with the Marrow test host and a short fuzz run. That test covers eating cake with a full bar and the bar draining under the hunger effect. Starving and slow healing have only unit tests.
+Tested with the Marrow test host and a short fuzz run. That test covers eating cake with a full bar and the bar draining under the hunger effect. Healing and starving have not been tested yet, neither in the game nor by a unit test.
 
 ## License
 
